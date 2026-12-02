@@ -250,6 +250,177 @@ function gridText(p, grid) {
   return out.join('\n') + '\n';
 }
 
+// ---- Belief propagation (cavity BP) ----
+// Weighted line marginals: weight(placement) = prod filled b * prod empty (1-b).
+// A/B are forward/backward weight tables; marg receives P(cell filled). Returns Z.
+function lineMarginals(b, n, clue, A, B, marg) {
+  const k = clue.length;
+  const Wd = n + 1;
+  let p = 1;
+  for (let i = 0; i <= n; i++) { A[i] = p; if (i < n) p *= (1 - b[i]); }
+  for (let j = 1; j <= k; j++) {
+    const len = clue[j - 1];
+    const row = j * Wd, prow = (j - 1) * Wd;
+    A[row] = 0;
+    for (let i = 1; i <= n; i++) {
+      let v = A[row + i - 1] * (1 - b[i - 1]);
+      const s = i - len;
+      if (s >= 0) {
+        let bp = 1;
+        for (let t = s; t < i; t++) bp *= b[t];
+        let pre;
+        if (j === 1) pre = A[s];
+        else if (s >= 1) pre = A[prow + s - 1] * (1 - b[s - 1]);
+        else pre = 0;
+        v += pre * bp;
+      }
+      A[row + i] = v;
+    }
+  }
+  const Z = A[k * Wd + n];
+  p = 1;
+  for (let i = n; i >= 0; i--) { B[k * Wd + i] = p; if (i > 0) p *= (1 - b[i - 1]); }
+  for (let j = k - 1; j >= 0; j--) {
+    const len = clue[j];
+    const row = j * Wd, nrow = (j + 1) * Wd;
+    B[row + n] = 0;
+    for (let i = n - 1; i >= 0; i--) {
+      let v = B[row + i + 1] * (1 - b[i]);
+      const e = i + len;
+      if (e <= n) {
+        let bp = 1;
+        for (let t = i; t < e; t++) bp *= b[t];
+        let suf;
+        if (e === n) suf = j + 1 === k ? 1 : 0;
+        else suf = B[nrow + e + 1] * (1 - b[e]);
+        v += bp * suf;
+      }
+      B[row + i] = v;
+    }
+  }
+  if (Z <= 0) return 0;
+  for (let t = 0; t < n; t++) {
+    let num = 0;
+    for (let j = 0; j < k; j++) {
+      const len = clue[j];
+      const lo = Math.max(0, t - len + 1), hi = Math.min(t, n - len);
+      for (let s = lo; s <= hi; s++) {
+        const e = s + len;
+        let pre;
+        if (s === 0) pre = j === 0 ? 1 : 0;
+        else pre = A[j * Wd + s - 1] * (1 - b[s - 1]);
+        if (pre === 0) continue;
+        let bp = 1;
+        for (let x = s; x < e; x++) bp *= b[x];
+        let suf;
+        if (e === n) suf = j + 1 === k ? 1 : 0;
+        else suf = B[(j + 1) * Wd + e + 1] * (1 - b[e]);
+        num += pre * bp * suf;
+      }
+    }
+    marg[t] = num / Z;
+  }
+  return Z;
+}
+
+function makeBPSCratch(maxN, maxK) {
+  return {
+    A: new Float64Array((maxK + 1) * (maxN + 1)),
+    B: new Float64Array((maxK + 1) * (maxN + 1)),
+    marg: new Float64Array(maxN),
+    rowB: new Float64Array(maxN),
+    colB: new Float64Array(maxN),
+  };
+}
+
+// Cavity BP: R/C are per-cell log-odds messages from the row/column factors.
+// A factor's message to a cell uses the other factor's messages only (cavity),
+// with the cell's own cavity contribution divided out. Returns beliefs.
+function computeBeliefs(p, iters, damping, BS) {
+  const { width: W, height: H, rows, cols } = p;
+  const N = W * H;
+  const R = new Float64Array(N);
+  const C = new Float64Array(N);
+  const { A, B, marg, rowB, colB } = BS;
+  const sig = (x) => 1 / (1 + Math.exp(-x));
+  const cl = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+  const logit = (v) => { const q = cl(v, 1e-9, 1 - 1e-9); return Math.log(q / (1 - q)); };
+  for (let it = 0; it < iters; it++) {
+    let mc = 0;
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) rowB[x] = cl(sig(C[y * W + x]), 1e-6, 1 - 1e-6);
+      if (lineMarginals(rowB, W, rows[y], A, B, marg) <= 0) continue;
+      for (let x = 0; x < W; x++) {
+        const i = y * W + x;
+        const m = cl(marg[x], 1e-9, 1 - 1e-9);
+        const nm = cl(logit(m) - logit(rowB[x]), -30, 30);
+        const nv = (1 - damping) * R[i] + damping * nm;
+        const ch = Math.abs(nv - R[i]);
+        if (ch > mc) mc = ch;
+        R[i] = nv;
+      }
+    }
+    for (let x = 0; x < W; x++) {
+      for (let y = 0; y < H; y++) colB[y] = cl(sig(R[y * W + x]), 1e-6, 1 - 1e-6);
+      if (lineMarginals(colB, H, cols[x], A, B, marg) <= 0) continue;
+      for (let y = 0; y < H; y++) {
+        const i = y * W + x;
+        const m = cl(marg[y], 1e-9, 1 - 1e-9);
+        const nm = cl(logit(m) - logit(colB[y]), -30, 30);
+        const nv = (1 - damping) * C[i] + damping * nm;
+        const ch = Math.abs(nv - C[i]);
+        if (ch > mc) mc = ch;
+        C[i] = nv;
+      }
+    }
+    if (mc < 1e-5) break;
+  }
+  const bel = new Float64Array(N);
+  for (let i = 0; i < N; i++) bel[i] = sig(R[i] + C[i]);
+  return bel;
+}
+
+// Exact DFS guided by BP beliefs: branch on the most confident unknown cell,
+// trying its believed value first, with line-solve propagation at every node.
+// Deterministic: fixed belief order, fixed value order, node-count budget.
+function bpSearch(p, beliefs, nodeBudget, work, S) {
+  const { width: W, height: H } = p;
+  const N = W * H;
+  const order = [...Array(N).keys()].sort((a, b) => Math.abs(beliefs[b] - 0.5) - Math.abs(beliefs[a] - 0.5));
+  const believed = new Int8Array(N);
+  for (let i = 0; i < N; i++) believed[i] = beliefs[i] > 0.5 ? F : E;
+  let nodes = 0;
+  let aborted = false;
+  const visit = (grid, dr, dc, oi) => {
+    if (aborted) return null;
+    if (++nodes > nodeBudget) { aborted = true; return null; }
+    const st = propagate(p, grid, 1e9, work, S, dr, dc);
+    if (st === 'contradiction') return null;
+    if (st === 'solved') return grid;
+    let cell = -1;
+    let o = oi;
+    while (o < order.length) {
+      const c = order[o++];
+      if (grid[c] === U) { cell = c; break; }
+    }
+    if (cell < 0) return verify(p, grid) ? grid : null;
+    const first = believed[cell];
+    const second = first === F ? E : F;
+    for (const v of [first, second]) {
+      const g = grid.slice();
+      g[cell] = v;
+      const dr2 = new Uint8Array(H), dc2 = new Uint8Array(W);
+      dr2[(cell / W) | 0] = 1;
+      dc2[cell % W] = 1;
+      const r = visit(g, dr2, dc2, o);
+      if (r) return r;
+      if (aborted) return null;
+    }
+    return null;
+  };
+  return visit(new Int8Array(N), null, null, 0);
+}
+
 const BUDGET_PER_PUZZLE = 200000;
 
 for (const id of readdirSync(I).sort()) {
@@ -271,7 +442,15 @@ for (const id of readdirSync(I).sort()) {
   else {
     solved = search(p, cap, work, S, useProbe, g0);
   }
-  const grid = solved ?? g0;
+  let grid = solved ?? g0;
+  if (!solved) {
+    // Fallback for probe-resistant puzzles: cavity BP beliefs guide an exact DFS.
+    const BS = makeBPSCratch(maxN, maxK);
+    const beliefs = computeBeliefs(p, 60, 0.5, BS);
+    const work2 = { n: 0 };
+    const bpSol = bpSearch(p, beliefs, 8000, work2, S);
+    if (bpSol) grid = bpSol;
+  }
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), gridText(p, grid));
 }
